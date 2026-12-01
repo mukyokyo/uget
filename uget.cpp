@@ -1,4 +1,4 @@
-// uget.cpp v4.1 - Immortal Multi-Mirror CLI Downloader with SHA-256 & Quiet Mode
+// uget.cpp v4.2 - Immortal Multi-Mirror CLI Downloader with SHA-256 & Quiet Mode
 // SPDX-License-Identifier: MIT
 // SPDX-FileCopyrightText: (C) 2026 mukyokyo
 //
@@ -63,6 +63,9 @@ constexpr uint32_t kMetaMagic = 0x34544755;  // "UGT4"
 constexpr int kMetaSaveTicks = 4;            // x 500 ms
 constexpr double kMiB = 1024.0 * 1024.0;
 constexpr size_t kSidecarLimit = 1024 * 1024;
+constexpr int kSidecarAttempts = 3;
+
+#define UGET_VERSION "4.2"
 
 // A split point is always at least kTailMinSplit past the committed position,
 // so one in-flight write can never cross it.
@@ -73,6 +76,8 @@ struct Config {
   std::wstring output;
   std::wstring expected_sha256;  // 64-char hex, "print", or empty
   bool sha_sidecar = true;
+  bool no_cache = false;
+  bool verbose = false;
   int threads = 8;
   int max_giveup_streak = 25;  // 0 = infinite
   int timeout_sec = 15;
@@ -469,7 +474,7 @@ void ApplyRequestOptions(HINTERNET hReq, const Config& cfg, bool is_https) {
 }
 
 HINTERNET OpenGetRequest(HINTERNET hConn, const ParsedUrl& pu, const Config& cfg, bool refresh) {
-  const DWORD flags = (pu.https ? WINHTTP_FLAG_SECURE : 0) | (refresh ? WINHTTP_FLAG_REFRESH : 0);
+  const DWORD flags = (pu.https ? WINHTTP_FLAG_SECURE : 0) | ((refresh || cfg.no_cache) ? WINHTTP_FLAG_REFRESH : 0);
   HINTERNET hReq = WinHttpOpenRequest(hConn, L"GET", pu.path_and_query.c_str(), nullptr, WINHTTP_NO_REFERER,
                                       WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
   RegisterHandle(hReq);
@@ -570,39 +575,43 @@ std::wstring BaseName(const std::wstring& p) {
   return s == std::wstring::npos ? p : p.substr(s + 1);
 }
 
-enum class FetchResult { Ok, Unusable, Unreachable };
+bool IsWordChar(wchar_t c) {
+  return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || c == L'_';
+}
 
-FetchResult FetchSmallText(HINTERNET hSession, const Config& cfg, const std::wstring& url, size_t limit, std::string& out) {
-  ParsedUrl pu;
-  if (!ParseUrl(url, pu)) return FetchResult::Unusable;
-  HINTERNET hConn = WinHttpConnect(hSession, pu.host.c_str(), pu.port, 0);
-  RegisterHandle(hConn);
-  HINTERNET hReq = hConn ? OpenGetRequest(hConn, pu, cfg, true) : nullptr;
-
-  FetchResult r = FetchResult::Unreachable;
-  if (hReq && SendAndReceive(hReq, L"")) {
-    r = FetchResult::Unusable;
-    uint64_t len = 0;
-    if (QueryStatus(hReq) == 200 && !(QueryContentLength(hReq, len) && len > limit)) {
-      out.clear();
-      char buf[16384];
-      bool eof = false;
-      for (;;) {
-        DWORD got = 0;
-        if (!WinHttpReadData(hReq, buf, sizeof(buf), &got)) break;
-        if (got == 0) {
-          eof = true;
-          break;
-        }
-        if (out.size() + got > limit) break;
-        out.append(buf, got);
-      }
-      if (eof && !out.empty()) r = FetchResult::Ok;
+// UTF-16 (with or without BOM), then UTF-8 (with or without BOM), then the ANSI code page.
+bool DecodeText(const std::string& body, std::wstring& text) {
+  const auto* b = reinterpret_cast<const unsigned char*>(body.data());
+  const size_t n = body.size();
+  const bool le_bom = n >= 2 && b[0] == 0xFF && b[1] == 0xFE;
+  const bool be_bom = n >= 2 && b[0] == 0xFE && b[1] == 0xFF;
+  const bool le_bare = !le_bom && !be_bom && n >= 2 && n % 2 == 0 && b[0] != 0 && b[1] == 0;
+  text.clear();
+  if (le_bom || be_bom || le_bare) {
+    for (size_t i = le_bare ? 0 : 2; i + 1 < n; i += 2) {
+      text.push_back(be_bom ? (wchar_t)((b[i] << 8) | b[i + 1]) : (wchar_t)(b[i] | (b[i + 1] << 8)));
     }
+    return !text.empty() && text.find(L'\0') == std::wstring::npos;
   }
-  CloseAndUnregisterHandle(hReq);
-  CloseAndUnregisterHandle(hConn);
-  return r;
+  if (body.find('\0') != std::string::npos) return false;
+  const size_t off = (n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) ? 3 : 0;
+  if (off >= n) return false;
+  for (const UINT cp : {(UINT)CP_UTF8, (UINT)CP_ACP}) {
+    const DWORD flags = (cp == CP_UTF8) ? MB_ERR_INVALID_CHARS : 0;
+    const int len = MultiByteToWideChar(cp, flags, body.data() + off, (int)(n - off), nullptr, 0);
+    if (len <= 0) continue;
+    text.assign(len, L'\0');
+    MultiByteToWideChar(cp, flags, body.data() + off, (int)(n - off), text.data(), len);
+    return true;
+  }
+  return false;
+}
+
+bool LooksLikeMarkup(const std::wstring& text) {
+  const size_t p = text.find_first_not_of(L" \t\r\n");
+  if (p != std::wstring::npos && text[p] == L'<') return true;
+  const std::wstring head = ToLower(text.substr(0, 4096));
+  return head.find(L"<html") != std::wstring::npos || head.find(L"<body") != std::wstring::npos;
 }
 
 struct ShaEntry {
@@ -610,47 +619,88 @@ struct ShaEntry {
   std::wstring name;
 };
 
-// Accepts GNU ("hash  name", "hash *name", bare hash) and BSD ("SHA256 (name) = hash") lines.
-// Any other non-comment line rejects the whole body, which filters out soft-404 HTML pages.
+// "hash  name", "hash *name", "hash"
+bool ParseGnuLine(std::wstring line, ShaEntry& e) {
+  if (!line.empty() && line[0] == L'\\') line.erase(0, 1);
+  if (line.size() < 64 || !IsSha256Hex(line.substr(0, 64))) return false;
+  if (line.size() > 64 && line[64] != L' ' && line[64] != L'\t') return false;
+  e.hash = line.substr(0, 64);
+  size_t p = line.find_first_not_of(L" \t", 64);
+  if (p != std::wstring::npos) {
+    if (line[p] == L'*') ++p;
+    e.name = line.substr(p);
+  }
+  return true;
+}
+
+// "SHA256 (name) = hash", "SHA256(name)= hash", "SHA2-256(name)= hash"
+bool ParseTaggedLine(const std::wstring& line, ShaEntry& e) {
+  const size_t lp = line.find(L'(');
+  const size_t eq = line.rfind(L'=');
+  if (lp == std::wstring::npos || eq == std::wstring::npos || eq < lp) return false;
+  const std::wstring tag = ToLower(Trim(line.substr(0, lp)));
+  if (tag != L"sha256" && tag != L"sha2-256" && tag != L"sha-256") return false;
+  const size_t rp = line.rfind(L')', eq);
+  const std::wstring hash = Trim(line.substr(eq + 1));
+  if (rp == std::wstring::npos || rp < lp || !IsSha256Hex(hash)) return false;
+  e.hash = hash;
+  e.name = line.substr(lp + 1, rp - lp - 1);
+  return true;
+}
+
+// certutil on older Windows prints the digest as 32 space-separated byte pairs.
+bool ParseSpacedHex(const std::wstring& line, std::wstring& out) {
+  if (line.size() != 95) return false;
+  std::wstring hex;
+  for (size_t i = 0; i < line.size(); i += 3) {
+    if (i + 2 < line.size() && line[i + 2] != L' ') return false;
+    hex.append(line, i, 2);
+  }
+  if (!IsSha256Hex(hex)) return false;
+  out = hex;
+  return true;
+}
+
+// Exactly one standalone 64-digit hex word: "sha256:<hash>", certutil, Get-FileHash rows, etc.
+bool ParseLoneHexWord(const std::wstring& line, std::wstring& out) {
+  int found = 0;
+  std::wstring hit;
+  for (size_t i = 0; i < line.size();) {
+    if (!IsWordChar(line[i])) {
+      ++i;
+      continue;
+    }
+    size_t j = i;
+    while (j < line.size() && IsWordChar(line[j])) ++j;
+    if (j - i == 64 && IsSha256Hex(line.substr(i, 64))) {
+      hit = line.substr(i, 64);
+      ++found;
+    }
+    i = j;
+  }
+  if (found != 1) return false;
+  out = hit;
+  return true;
+}
+
+// Unrecognized lines (PGP armor, headers, other algorithms) are skipped; markup is rejected.
 bool ParseShaList(const std::string& body, std::vector<ShaEntry>& out) {
   out.clear();
-  if (body.find('\0') != std::string::npos) return false;
-  const size_t bom = body.compare(0, 3, "\xEF\xBB\xBF") == 0 ? 3 : 0;
-  const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, body.data() + bom, (int)(body.size() - bom), nullptr, 0);
-  if (n <= 0) return false;
-  std::wstring text(n, L'\0');
-  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, body.data() + bom, (int)(body.size() - bom), text.data(), n);
+  std::wstring text;
+  if (!DecodeText(body, text) || LooksLikeMarkup(text)) return false;
 
   for (size_t start = 0; start < text.size();) {
     size_t nl = text.find(L'\n', start);
     if (nl == std::wstring::npos) nl = text.size();
     std::wstring line = Trim(text.substr(start, nl - start));
     start = nl + 1;
+    if (line.compare(0, 2, L"- ") == 0) line = Trim(line.substr(2));
     if (line.empty() || line[0] == L'#') continue;
-    if (line[0] == L'\\') line.erase(0, 1);
 
     ShaEntry e;
-    if (line.size() >= 64 && IsSha256Hex(line.substr(0, 64)) &&
-        (line.size() == 64 || line[64] == L' ' || line[64] == L'\t')) {
-      e.hash = line.substr(0, 64);
-      size_t p = line.find_first_not_of(L" \t", 64);
-      if (p != std::wstring::npos) {
-        if (line[p] == L'*') ++p;
-        e.name = line.substr(p);
-      }
-    } else if (line.compare(0, 6, L"SHA256") == 0) {
-      const size_t lp = line.find(L'(');
-      const size_t rp = line.rfind(L')');
-      const size_t eq = line.rfind(L'=');
-      if (lp == std::wstring::npos || line.find_first_not_of(L' ', 6) != lp || rp == std::wstring::npos || rp < lp ||
-          eq == std::wstring::npos || eq < rp) {
-        return false;
-      }
-      e.hash = Trim(line.substr(eq + 1));
-      e.name = line.substr(lp + 1, rp - lp - 1);
-      if (!IsSha256Hex(e.hash)) return false;
-    } else {
-      return false;
+    if (!ParseGnuLine(line, e) && !ParseTaggedLine(line, e) && !ParseSpacedHex(line, e.hash) &&
+        !ParseLoneHexWord(line, e.hash)) {
+      continue;
     }
     e.hash = ToLower(e.hash);
     out.push_back(std::move(e));
@@ -658,17 +708,20 @@ bool ParseShaList(const std::string& body, std::vector<ShaEntry>& out) {
   return !out.empty();
 }
 
+// Name match first; a per-file sidecar may also carry a single unnamed or differently named digest.
 bool PickSha(const std::vector<ShaEntry>& entries, const std::vector<std::wstring>& names, bool per_file, std::wstring& out) {
-  if (per_file && entries.size() == 1) {
-    out = entries[0].hash;
-    return true;
-  }
   std::wstring found;
   for (const auto& e : entries) {
     const std::wstring b = ToLower(BaseName(e.name));
     if (b.empty()) continue;
     for (const auto& n : names) {
       if (n.empty() || ToLower(n) != b) continue;
+      if (!found.empty() && found != e.hash) return false;
+      found = e.hash;
+    }
+  }
+  if (found.empty() && per_file) {
+    for (const auto& e : entries) {
       if (!found.empty() && found != e.hash) return false;
       found = e.hash;
     }
@@ -683,44 +736,185 @@ struct SidecarCandidate {
   bool per_file;
 };
 
-std::vector<SidecarCandidate> SidecarCandidates(const std::wstring& url) {
-  const std::wstring base = url.substr(0, url.find_first_of(L"?#"));
+void AddSidecarCandidates(const std::wstring& url, bool with_query, std::vector<SidecarCandidate>& out) {
+  const size_t cut = url.find_first_of(L"?#");
+  const std::wstring base = url.substr(0, cut);
+  std::wstring query;
+  if (with_query) {
+    if (cut == std::wstring::npos || url[cut] != L'?') return;
+    const size_t frag = url.find(L'#', cut);
+    query = url.substr(cut, frag == std::wstring::npos ? std::wstring::npos : frag - cut);
+    if (query.size() <= 1) return;
+  }
   const size_t scheme = base.find(L"://");
-  if (base.find(L'/', scheme == std::wstring::npos ? 0 : scheme + 3) == std::wstring::npos) return {};
+  if (base.find(L'/', scheme == std::wstring::npos ? 0 : scheme + 3) == std::wstring::npos) return;
   const size_t last = base.find_last_of(L'/');
-  std::vector<SidecarCandidate> out;
+
+  auto add = [&](const std::wstring& u, bool per_file) {
+    const std::wstring full = u + query;
+    for (const auto& c : out) {
+      if (c.url == full) return;
+    }
+    out.push_back({full, per_file});
+  };
   if (last + 1 < base.size()) {
-    out.push_back({base + L".sha256", true});
-    out.push_back({base + L".sha256sum", true});
+    for (const wchar_t* ext : {L".sha256", L".sha256sum", L".sha256.txt"}) add(base + ext, true);
   }
   const std::wstring dir = base.substr(0, last + 1);
-  out.push_back({dir + L"SHA256SUMS", false});
-  out.push_back({dir + L"sha256sums.txt", false});
-  return out;
+  for (const wchar_t* list : {L"SHA256SUMS", L"SHA256SUMS.txt", L"sha256sums.txt", L"sha256sum.txt", L"SHASUMS256.txt",
+                              L"CHECKSUM", L"checksums.txt"}) {
+    add(dir + list, false);
+  }
 }
 
-// Best effort: one request per candidate, and an unreachable host skips to the next mirror.
-std::wstring FindSidecarSha256(HINTERNET hSession, const Config& cfg, const ProbeResult& probe, std::wstring& source) {
-  std::vector<std::wstring> urls{probe.origin_url};
-  for (const auto& m : g_mirrors) {
-    if (!m.dead && m.original_url != probe.origin_url) urls.push_back(m.original_url);
+enum class FetchKind { Ok, Missing, Retryable, Unreachable, Rejected };
+
+struct FetchResult {
+  FetchKind kind = FetchKind::Unreachable;
+  std::wstring note;
+};
+
+FetchResult FetchSmallText(HINTERNET hSession, const Config& cfg, const std::wstring& url, size_t limit, std::string& out) {
+  FetchResult r;
+  wchar_t note[64];
+  ParsedUrl pu;
+  if (!ParseUrl(url, pu)) {
+    r.kind = FetchKind::Rejected;
+    r.note = L"invalid URL";
+    return r;
   }
-  for (const auto& url : urls) {
-    const std::vector<std::wstring> names{FilenameFromUrl(url), probe.filename};
-    for (const auto& cand : SidecarCandidates(url)) {
-      if (g_stop.load()) return L"";
-      std::string body;
-      std::vector<ShaEntry> entries;
-      std::wstring hash;
-      const FetchResult r = FetchSmallText(hSession, cfg, cand.url, kSidecarLimit, body);
-      if (r == FetchResult::Unreachable) break;
-      if (r == FetchResult::Ok && ParseShaList(body, entries) && PickSha(entries, names, cand.per_file, hash)) {
-        source = cand.url;
-        return hash;
+  HINTERNET hConn = WinHttpConnect(hSession, pu.host.c_str(), pu.port, 0);
+  RegisterHandle(hConn);
+  HINTERNET hReq = hConn ? OpenGetRequest(hConn, pu, cfg, true) : nullptr;
+
+  if (!hReq || !SendAndReceive(hReq, L"")) {
+    const DWORD err = GetLastError();
+    swprintf(note, 64, L"network error %lu", err);
+    r.note = note;
+  } else {
+    const DWORD status = QueryStatus(hReq);
+    swprintf(note, 64, L"HTTP %lu", status);
+    r.note = note;
+    uint64_t len = 0;
+    if (status == 404 || status == 410) {
+      r.kind = FetchKind::Missing;
+    } else if (status == 429 || status >= 500) {
+      r.kind = FetchKind::Retryable;
+    } else if (status != 200) {
+      r.kind = FetchKind::Rejected;
+    } else if (QueryContentLength(hReq, len) && len > limit) {
+      r.kind = FetchKind::Rejected;
+      r.note = L"too large for a checksum file";
+    } else {
+      out.clear();
+      char buf[16384];
+      r.kind = FetchKind::Retryable;
+      for (;;) {
+        DWORD got = 0;
+        if (!WinHttpReadData(hReq, buf, sizeof(buf), &got)) {
+          const DWORD err = GetLastError();
+          swprintf(note, 64, L"network error %lu while reading", err);
+          r.note = note;
+          break;
+        }
+        if (got == 0) {
+          r.kind = out.empty() ? FetchKind::Rejected : FetchKind::Ok;
+          if (out.empty()) r.note = L"empty body";
+          break;
+        }
+        if (out.size() + got > limit) {
+          r.kind = FetchKind::Rejected;
+          r.note = L"too large for a checksum file";
+          break;
+        }
+        out.append(buf, got);
       }
     }
   }
-  return L"";
+  CloseAndUnregisterHandle(hReq);
+  CloseAndUnregisterHandle(hConn);
+  return r;
+}
+
+struct SidecarSearch {
+  std::wstring hash;
+  std::wstring source;
+  int tried = 0;
+  int missing = 0;
+  int unusable = 0;
+  int failed = 0;
+};
+
+// Best effort: transient failures are retried briefly, and a host that stays unreachable is skipped.
+SidecarSearch FindSidecarSha256(HINTERNET hSession, const Config& cfg, const ProbeResult& probe) {
+  SidecarSearch res;
+  std::vector<SidecarCandidate> cands;
+  std::vector<std::wstring> names{probe.filename};
+
+  std::vector<const MirrorState*> order;
+  for (const auto& m : g_mirrors) {
+    if (!m.dead && m.original_url == probe.origin_url) order.push_back(&m);
+  }
+  for (const auto& m : g_mirrors) {
+    if (!m.dead && m.original_url != probe.origin_url) order.push_back(&m);
+  }
+  for (const MirrorState* m : order) {
+    names.push_back(FilenameFromUrl(m->original_url));
+    AddSidecarCandidates(m->original_url, false, cands);
+    AddSidecarCandidates(m->original_url, true, cands);
+    if (!m->direct_url.empty() && m->direct_url != m->original_url) {
+      names.push_back(FilenameFromUrl(m->direct_url));
+      AddSidecarCandidates(m->direct_url, false, cands);
+    }
+  }
+
+  std::vector<std::wstring> dead_hosts;
+  for (const auto& cand : cands) {
+    if (g_stop.load()) break;
+    ParsedUrl pu;
+    if (!ParseUrl(cand.url, pu)) continue;
+    if (std::find(dead_hosts.begin(), dead_hosts.end(), pu.host) != dead_hosts.end()) continue;
+
+    ++res.tried;
+    std::string body;
+    FetchResult r;
+    for (int attempt = 1;; ++attempt) {
+      r = FetchSmallText(hSession, cfg, cand.url, kSidecarLimit, body);
+      const bool transient = r.kind == FetchKind::Retryable || r.kind == FetchKind::Unreachable;
+      if (!transient || attempt >= kSidecarAttempts || !InterruptibleSleep(1000 * attempt)) break;
+    }
+    if (g_stop.load()) break;
+
+    std::wstring outcome = r.note;
+    bool show = cfg.verbose;
+    if (r.kind == FetchKind::Ok) {
+      std::vector<ShaEntry> entries;
+      std::wstring hash;
+      if (!ParseShaList(body, entries)) {
+        outcome = L"unreadable content";
+      } else if (!PickSha(entries, names, cand.per_file, hash)) {
+        outcome = L"no entry for this file";
+      } else {
+        if (cfg.verbose) LogInfoW(L"[*] checksum: %ls -> found\n", cand.url.c_str());
+        res.hash = hash;
+        res.source = cand.url;
+        return res;
+      }
+      ++res.unusable;
+      show = true;
+    } else if (r.kind == FetchKind::Missing) {
+      ++res.missing;
+    } else {
+      ++res.failed;
+      if (r.kind != FetchKind::Rejected) show = true;
+      if (r.kind == FetchKind::Unreachable) {
+        dead_hosts.push_back(pu.host);
+        outcome += L", skipping host";
+      }
+    }
+    if (show) LogInfoW(L"[*] checksum: %ls -> %ls\n", cand.url.c_str(), outcome.c_str());
+  }
+  return res;
 }
 
 bool SelectAndPaceMirror(int worker_id, size_t& out_mirror_idx, std::wstring& out_target_url, bool& out_is_refresh) {
@@ -1309,7 +1503,7 @@ bool CheckExistingFileMatches(const std::wstring& path, bool size_known, uint64_
 
 void PrintUsage() {
   printf(
-      "uget v4.1 - Immortal Multi-Mirror CLI Downloader (UCRT + WinHTTP + CNG)\n"
+      "uget v" UGET_VERSION " - Immortal Multi-Mirror CLI Downloader (UCRT + WinHTTP + CNG)\n"
       "Usage: uget [options] <URL1> [URL2 ...]\n\n"
       "Options:\n"
       "  -o, -O <file>        Output filename (default: auto-detect)\n"
@@ -1319,12 +1513,15 @@ void PrintUsage() {
       "  --min-speed <KiB/s>  Drop a ranged connection slower than this over the window (default: 1, 0=off)\n"
       "  --sha256 <hash>      Verify against this SHA-256 ('print' to show the digest)\n"
       "  --no-sha-sidecar     Do not look for a published checksum next to the URL\n"
+      "  --no-cache           Ask proxies for a fresh copy on every request\n"
+      "  -v, --verbose        Show every checksum lookup\n"
       "  --http2              Allow HTTP/2 (connections to the same host get multiplexed)\n"
       "  -q, --quiet          Quiet mode (suppress progress bar & info logs)\n"
       "  -k                   Allow insecure TLS and HTTPS->HTTP redirects\n"
       "\n"
-      "Without a --sha256 hash, <URL>.sha256, <URL>.sha256sum, SHA256SUMS or sha256sums.txt\n"
-      "next to the file is used for verification when one can be found.\n");
+      "Without a --sha256 hash, a checksum published next to the file is used when found:\n"
+      "  <URL>.sha256, .sha256sum, .sha256.txt, SHA256SUMS[.txt], sha256sums.txt,\n"
+      "  sha256sum.txt, SHASUMS256.txt, CHECKSUM, checksums.txt\n");
 }
 
 int main() {
@@ -1361,6 +1558,10 @@ int main() {
       cfg.expected_sha256 = NormalizeSha256Arg(argv[++i]);
     } else if (arg == L"--no-sha-sidecar") {
       cfg.sha_sidecar = false;
+    } else if (arg == L"--no-cache") {
+      cfg.no_cache = true;
+    } else if (arg == L"-v" || arg == L"--verbose") {
+      cfg.verbose = true;
     } else if (arg == L"--http2") {
       cfg.http2 = true;
     } else if (arg == L"-q" || arg == L"--quiet") {
@@ -1420,7 +1621,7 @@ int main() {
   WinHttpSetOption(hSession, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &max_conns, sizeof(max_conns));
   WinHttpSetOption(hSession, WINHTTP_OPTION_MAX_CONNS_PER_1_0_SERVER, &max_conns, sizeof(max_conns));
 
-  LogInfo("[*] Probing %zu mirror(s)...\n", g_mirrors.size());
+  LogInfo("[*] uget v" UGET_VERSION " | Probing %zu mirror(s)...\n", g_mirrors.size());
   const ProbeResult probe = ProbeMirrors(hSession, cfg);
   if (!probe.ok) {
     WinHttpCloseHandle(hSession);
@@ -1440,16 +1641,20 @@ int main() {
 
   std::wstring sha_source;
   if (expected_sha.empty() && cfg.sha_sidecar) {
-    expected_sha = FindSidecarSha256(hSession, cfg, probe, sha_source);
+    const SidecarSearch found = FindSidecarSha256(hSession, cfg, probe);
     if (g_stop.load()) {
       WinHttpCloseHandle(hSession);
       fprintf(stderr, "\n[!] Cancelled by Ctrl+C.\n");
       return 130;
     }
-    if (!expected_sha.empty()) {
+    if (!found.hash.empty()) {
+      expected_sha = found.hash;
+      sha_source = found.source;
       LogInfoW(L"[*] SHA-256 from %ls\n", sha_source.c_str());
     } else {
-      LogInfo("[*] No published checksum found. Integrity will not be verified.\n");
+      LogInfo("[*] No published checksum found (%d tried: %d not found, %d unusable, %d failed). "
+              "Integrity will not be verified.\n",
+              found.tried, found.missing, found.unusable, found.failed);
     }
   }
 
@@ -1655,6 +1860,7 @@ int main() {
           // A stale published checksum must not trigger an endless re-download loop.
           fwprintf(stderr, L"    Source  : %ls\n    Kept '%ls' for inspection.\n", sha_source.c_str(), part_file.c_str());
         }
+        if (!cfg.no_cache) fwprintf(stderr, L"    A proxy may have served a stale copy; retry with --no-cache.\n");
         return 2;
       }
       if (!expected_sha.empty()) LogInfoW(L"[+] SHA-256 verified OK (%ls)\n", actual_sha256.c_str());
